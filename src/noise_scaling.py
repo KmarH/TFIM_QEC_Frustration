@@ -12,6 +12,26 @@ simulates circuits; it has no submission path.
   (lam - 1) * q_P insert the 2q Pauli P of the model (one draw per gate). To first order the 2q
   error becomes lam * q_P per component. It scales exactly what the model contains and nothing
   else: not 1q, SPAM or idle noise.
+  **Scope caveat [review/18 F6, 2026-10-23].** research/07-noise-scaling.md supports this method
+  only before the 2q ROTATIONS (2503.20870 S1.4, "before each U_ZZ ... probability (alpha-1)p_j"),
+  and its PEA row records that such a model "is valid only when combined with random Pauli
+  twirls". Since DECIDED-9 (2026-10-24) BOTH `insert_paulis` and `run_iceberg_scaled` go beyond
+  that support on purpose: they insert before every 2q gate - syndrome-extraction CX and
+  rotation-gadget CX included - using the rotation-learned channel (the trajectory simulation is
+  UNTWIRLED). That extension is **[inferred], not [derived]**, and the KB does not cover it. It is
+  also only first-order-faithful for ZZPhase: inserting before the gate while the intrinsic fault
+  lands after is exact for ZZPhase (depolarizing is unitarily covariant and ZZ commutes with the
+  rotation) but not for CX, where CX (Z x Z) CX = I x Z moves the eta-biased excess into a
+  different Iceberg detection class (review/18 F7).
+  **One lambda scope (DECIDED-9, project lead 2026-10-24): every two-qubit gate.** Until then
+  three scopes coexisted (review/18 F3); now the trajectory simulator, `run_*_scaled`,
+  `q3_scaling._NAMED_SCOPES["2q"]` / `CANONICAL_2Q_SCOPE` (Stim), `insert_paulis` (pytket) and
+  `config.noise_scaling.fold_scope` all mean ("rot-cx", "rot-zz", "syn-cx") - the full set of 2q
+  classes, checked by tests/test_lambda_scope.py. Why this departs from the paper's rotations-only
+  wording: 2503.20870 amplifies the 2Q gates of an UNENCODED circuit, all of which are ZZ
+  rotations; applied to an encoded circuit the same rule reaches the code's own CX gates, and
+  leaving those at lambda = 1 would make a "noisier machine" spare exactly the gates the encoding
+  adds. Assumption carried: the CX channel equals the rotation-learned channel [assumed].
 - Folding [derived; 2005.10921]: ZZPhase(a) -> ZZPhase(a) [ZZPhase(-a) ZZPhase(a)]^k, lam = 2k+1.
   The twirled total error is x lam to first order for any Pauli channel. The Pauli composition is
   x lam only for channels with q_P = q_{P.ZZ} on anticommuting P (true of the prior, not in
@@ -45,8 +65,11 @@ from src.noisy_q3 import (
     _fault_1q,
     _fault_2q,
     _record_steps,
+    apply_segment_biased,
     check_memory,
     readout_flip,
+    run_iceberg,
+    sector_mask,
 )
 
 PauliModel = dict[str, float]
@@ -84,14 +107,26 @@ def _draw(model: PauliModel, scale: float, rng: np.random.Generator) -> str | No
 
 def insert_paulis(circuit: Circuit, lam: float, model: PauliModel,
                   rng: np.random.Generator) -> Circuit:
-    """Copy of `circuit` with, before every ZZPhase, the 2q Pauli P inserted with probability
-    (lam-1)*model[P] (one draw per gate). label[0] acts on the gate's first qubit. The Paulis are
-    emitted as 1q X/Y/Z gates, so the 2q count is unchanged. lam >= 1."""
+    """Copy of `circuit` with, before every TWO-QUBIT gate (DECIDED-9: CX as well as ZZPhase),
+    the 2q Pauli P inserted with probability (lam-1)*model[P] (one draw per gate). label[0] acts
+    on the gate's first qubit. The Paulis are emitted as 1q X/Y/Z gates, so the 2q count is
+    unchanged. lam >= 1. The insertion sits BEFORE the gate, exactly where run_iceberg_scaled
+    puts it, so the circuit and the classical prediction carry the same amplification (for CX
+    this is an excess channel conjugated by the gate relative to the intrinsic fault after it -
+    review/18 F7, a stated modelling caveat). On a ZZPhase-only (bare) circuit the draws are the
+    same as before 2026-10-24."""
     if lam < 1:
         raise ValueError(f"lam must be >= 1, got {lam}")
-    out = Circuit(circuit.n_qubits, circuit.n_bits)
+    # Same registers as the input (2026-10-24), so encoded circuits with named classical registers,
+    # mid-circuit measurements, resets and conditionals pass through unchanged; for a circuit on
+    # the default "q" / "c" registers this is the same as Circuit(n_qubits, n_bits).
+    out = Circuit()
+    for reg in circuit.q_registers:
+        out.add_q_register(reg.name, reg.size)
+    for reg in circuit.c_registers:
+        out.add_c_register(reg.name, reg.size)
     for cmd in circuit.get_commands():
-        if cmd.op.type == OpType.ZZPhase:
+        if _is_2q_gate(cmd):
             lab = _draw(model, lam - 1, rng)
             if lab:
                 for q, x in zip(cmd.qubits, lab, strict=True):
@@ -99,6 +134,14 @@ def insert_paulis(circuit: Circuit, lam: float, model: PauliModel,
                         out.add_gate(_OP1[x], [q])
         out.add_gate(cmd.op, cmd.args)
     return out
+
+
+_NOT_GATES = frozenset({OpType.Barrier, OpType.Measure, OpType.Reset})
+
+
+def _is_2q_gate(cmd) -> bool:
+    """A unitary two-qubit gate (not a barrier, measurement or reset, no classical args)."""
+    return len(cmd.qubits) == 2 and not cmd.bits and cmd.op.type not in _NOT_GATES
 
 
 def fold_circuit(circuit: Circuit, lam: int) -> Circuit:
@@ -146,7 +189,8 @@ def _scaled_stim(lam: float, scope: Sequence[str]):
 
 
 def scaled_stim_rates(prog, noise: NoiseRates, lam: float,
-                      scope: Sequence[str] = ("rot-zz", "syn-cx")) -> dict[str, float]:
+                      scope: Sequence[str] = tuple(sorted(CONFIG.q3_scaling.lambda_scope)),
+                      ) -> dict[str, float]:
     """First-order per-step rates with the `scope` noise classes x lam: 'bare_or_undetected' (the
     bare program's fault rate, or the code's undetected-logical rate) and 'detected' (0 for a
     program without detectors). [derived accounting, ASSUMED noise]
@@ -197,6 +241,9 @@ def run_bare_scaled(d: TriangularDimers, spins0: np.ndarray, *, lam: float, meth
     ZZi = ZZ.conj()
     down = [s for s, v in enumerate(np.asarray(spins0).reshape(-1)) if v < 0]
     acc = np.zeros((n_batches, len(rec), 1 << N))
+    wpsum = np.zeros((n_batches, len(rec)))
+    wp2sum = np.zeros((n_batches, len(rec)))
+    smask = sector_mask(d, spins0)
     wsum = np.zeros((n_batches, len(rec)))
     noiseless = not (noise.p1 or noise.p2 or noise.pm)
 
@@ -220,6 +267,9 @@ def run_bare_scaled(d: TriangularDimers, spins0: np.ndarray, *, lam: float, meth
             p = readout_flip(np.abs(sv.flat()) ** 2, range(N), N, noise.pm)
             acc[b, kk] += p
             wsum[b, kk] += 1.0
+            pin = float(p[smask].sum())
+            wpsum[b, kk] += pin
+            wp2sum[b, kk] += pin * pin
 
         ki = 0
         if rec[0] == 0:
@@ -252,7 +302,79 @@ def run_bare_scaled(d: TriangularDimers, spins0: np.ndarray, *, lam: float, meth
                 ki += 1
         if noiseless:            # deterministic: one trajectory is the exact answer (as run_bare)
             return NoisyRun("ideal", np.array(rec), dt, acc[b:b + 1], wsum[b:b + 1], 1)
-    return NoisyRun("bare", np.array(rec), dt, acc, wsum, n_traj)
+    return NoisyRun("bare", np.array(rec), dt, acc, wsum, n_traj, None, wpsum, wp2sum)
+
+
+# --------------------------------------------------------------------------- #
+# Trajectories at scale lam, ENCODED arm (decision D6, 2026-10-22)
+# --------------------------------------------------------------------------- #
+class _OneCommand:
+    """One-command stand-in for a pytket segment.
+
+    It lets `run_iceberg_scaled` reuse noisy_q3.apply_segment_biased — the verified gate dispatch
+    and ZZ-biased fault sampling — command by command, so the amplifying Pauli can go in front of
+    each 2-qubit gate without duplicating either the gate dispatch or the trajectory loop.
+    """
+
+    __slots__ = ("_cmd",)
+
+    def __init__(self, cmd):
+        self._cmd = cmd
+
+    def get_commands(self):
+        return (self._cmd,)
+
+
+def run_iceberg_scaled(d: TriangularDimers, spins0: np.ndarray, *, lam: float, method: str,
+                       J: float, h: float, dt: float, n_steps: int, noise: NoiseRates, n_traj: int,
+                       n_batches: int, record_every: int, rng: np.random.Generator, max_spins: int,
+                       mem_gb: float = 2.0, model: PauliModel | None = None) -> NoisyRun:
+    """noisy_q3.run_iceberg at noise scale lam, by Pauli insertion on the two-qubit gates.
+
+    Before every 2-qubit gate of the encoded circuit — the logical ZZ rotations, the
+    rotation-gadget CX AND the syndrome-extraction CX gates, i.e. the canonical every-2q scope
+    ("rot-cx", "rot-zz", "syn-cx") of `scaled_stim_rates` (DECIDED-9) — a
+    Pauli P drawn from `model` (default: the prior channel of `noise`) is inserted with
+    probability (lam-1)*q_P, one draw per gate; then the gate and its usual fault follow. This is
+    the same mechanism and the same channel as `run_bare_scaled(method="insert")`, so the two arms
+    of the lambda ladder are amplified alike: the 2q channel scales, while 1q, SPAM and idle noise
+    stay at lam = 1.
+
+    At lam = 1 no randomness is drawn, so the run is bitwise identical to `run_iceberg` at the
+    same seed and the lam = 1 rung stays comparable to data/q3_noisy.txt.
+
+    `method="fold"` is refused: folding the encoded circuit would also fold the syndrome CX gates,
+    which changes the code's detection structure rather than only its error rate (a separate
+    design question, not an assumption this function may make silently).
+
+    Classical prediction under the ASSUMED noise model; never an H2 result.
+    """
+    if method == "fold":
+        raise NotImplementedError(
+            "folding is not defined for the encoded arm: it would fold the syndrome-extraction "
+            "CX gates too, changing the code's detection structure and not only its error rate. "
+            "Use method='insert' (decision D6, 2026-10-22)."
+        )
+    if method != "insert":
+        raise ValueError(f"method must be 'insert' for the encoded arm, got {method!r}")
+    if lam < 1:
+        raise ValueError(f"lam must be >= 1, got {lam}")
+    model = prior_model(noise) if model is None else model
+
+    def apply_u(sv, seg, rng_, noise_):
+        for cmd in seg.get_commands():
+            qs = [q.index[0] for q in cmd.qubits]
+            if len(qs) == 2:
+                lab = _draw(model, lam - 1, rng_)
+                if lab:
+                    for q, x in zip(qs, lab, strict=True):
+                        if x != "I":
+                            sv.apply1(_PAULI[x], q)
+            apply_segment_biased(sv, _OneCommand(cmd), rng_, noise_)
+
+    return run_iceberg(d, spins0, J=J, h=h, dt=dt, n_steps=n_steps, noise=noise, n_traj=n_traj,
+                       n_batches=n_batches, record_every=record_every, rng=rng,
+                       max_spins=max_spins, mem_gb=mem_gb, apply_u=apply_u)
 
 
 # --------------------------------------------------------------------------- #
