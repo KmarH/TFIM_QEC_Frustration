@@ -598,6 +598,11 @@ class Q3ScalingConfig:
         (20, 0.5, 3): {"ice_steps": 12, "batch_ice": 23, "traj_ice": 460,
                        "batch_bare": 6, "traj_bare": 120},
     })
+    # EXTENSION (2026-10-28, project lead's request; tests/test_q3_n20_extension.py): extra shards
+    # beyond rerun_shards, same per-shard budget and window, fresh seeds (shard index = seed_extra).
+    # This departs from the one-re-run-and-final rule above, so it is reported as a pre-declared
+    # extension (shards 20..39 of this cell only), never as a replacement of the 20-shard result.
+    rerun_extension: dict = field(default_factory=lambda: {(20, 0.5, 3): 20})
 
 
 @dataclass

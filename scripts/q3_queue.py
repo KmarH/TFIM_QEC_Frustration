@@ -53,7 +53,7 @@ def all_jobs() -> list[str]:
     qs = CONFIG.q3_scaling
     jobs = [f"{_cell(*c)}/replay" for c in REPLAYS]
     for c in sorted(qs.rerun, key=lambda c: (-c[0], c[1], c[2])):
-        jobs += [f"{_cell(*c)}/s{i}" for i in range(qs.rerun_shards)]
+        jobs += [f"{_cell(*c)}/s{i}" for i in range(qs.rerun_shards + qs.rerun_extension.get(c, 0))]
     return jobs
 
 

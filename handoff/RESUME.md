@@ -778,3 +778,16 @@ merely restated. Draft (superseded by the 01b3c4d4 three-cell draft, kept for th
   tracking — slow, not stuck. Next 12 h mark ≈ 05:28 tomorrow; projection ≈ 07:30.
 - `docs/q3_scaling.md` §4.4 correctly still **PENDING**; `data/q3_sweep.txt` at 10 cells.
 - **No commit, no push, no hardware, no Nexus, no HQC.** This session wrote only this section.
+
+## N = 20 EXTENSION LAUNCHED ON OLP, 2026-10-28 (session 12f72941)
+
+Project lead asked for more batches on the N = 20 cell, on OLP. Scope chosen: **(20, 0.5, 3) only, +20
+shards (20..39)**, same per-shard budget (23 Iceberg / 6 bare) and window (12 steps). This departs from
+DECIDED-10's "one re-run, final, no optional stopping", so it is pre-declared as an extension:
+`config.q3_scaling.rerun_extension`, frozen test `tests/test_q3_n20_extension.py` (43 related tests pass).
+Reported later as an extension, never as a replacement of the 20-shard result; the 20-shard
+`cell_N20_h0.5_lam3.json` must be copied to `superseded/` before any 40-shard merge.
+
+- Host OLP (pululunga@100.111.130.126), tree `~/TFIM-q3ext` (uploaded from the working tree, uncommitted), `.venv` Python 3.14.4 with numpy 2.5.3, scipy 1.18.1, stim 1.16.0, pytket 2.18.4.
+- Worker: `scripts/q3_queue.py --worker --jobs-file runs/q3_sweep/queue/olp.txt`, serial, `OMP_NUM_THREADS=1`; resumable. Output: `~/TFIM-q3ext/runs/q3_sweep/shards/`. Log: `runs/q3_sweep/queue/worker.log`.
+- Started 21:34 OLP time. Expected time **[inferred]: 3.5 to 7 days** (past shards of this cell: 2.9-4.3 h on the cloud instance; OLP is slower). No HQC, no hardware.

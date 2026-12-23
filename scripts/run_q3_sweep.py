@@ -120,8 +120,9 @@ def resolve_settings(n_logical: int, h: float, lam: float, cli: dict,
             base.update(traj_bare=rr["traj_bare"], traj_ice=rr["traj_ice"],
                         batches=qs.rerun_shards)
         else:
-            if not 0 <= shard < qs.rerun_shards:
-                raise ValueError(f"shard {shard} outside 0..{qs.rerun_shards - 1}")
+            n_sh = qs.rerun_shards + qs.rerun_extension.get(key, 0)
+            if not 0 <= shard < n_sh:
+                raise ValueError(f"shard {shard} outside 0..{n_sh - 1}")
             base.update(traj_bare=rr["batch_bare"], traj_ice=rr["batch_ice"], batches=1)
         base["ice_steps"] = rr["ice_steps"]
     elif shard is not None:
@@ -241,12 +242,20 @@ def _shard_name(n: int, h: float, lam: float, shard: int) -> str:
     return f"cell_N{n}_h{h:g}_lam{lam:g}_shard{shard:02d}.json"
 
 
-def merge_shards(n: int, h: float, lam: float, partial: bool = False) -> str:
+def merge_shards(n: int, h: float, lam: float, partial: bool = False,
+                 with_extension: bool = False) -> str:
     """Pool runs/q3_sweep/shards/<cell>_shardNN.json into runs/q3_sweep/<cell>.json. A cell file
-    already there is MOVED to runs/q3_sweep/superseded/ first (never overwritten in place)."""
+    already there is MOVED to runs/q3_sweep/superseded/ first (never overwritten in place).
+    with_extension pools the pre-declared extension shards too (config.q3_scaling.rerun_extension)
+    into runs/q3_sweep/extension/<cell>.json and leaves the 20-shard cell file untouched: the
+    extension is reported next to the re-run, never in place of it."""
     qs = CONFIG.q3_scaling
     sdir = os.path.join(WORK_DIR, "shards")
-    names = [_shard_name(n, h, lam, i) for i in range(qs.rerun_shards)]
+    n_ext = qs.rerun_extension.get(_key(n, h, lam), 0)
+    if with_extension and not n_ext:
+        raise SystemExit(f"cell {_key(n, h, lam)} has no declared extension")
+    names = [_shard_name(n, h, lam, i)
+             for i in range(qs.rerun_shards + (n_ext if with_extension else 0))]
     have = [x for x in names if os.path.exists(os.path.join(sdir, x))]
     if len(have) < len(names) and not partial:
         raise SystemExit(f"{len(have)} of {len(names)} shards present; pass --partial to pool them")
@@ -268,6 +277,11 @@ def merge_shards(n: int, h: float, lam: float, partial: bool = False) -> str:
                                 seconds_ideal=sum(c["provenance"]["seconds_ideal"] for c in cells),
                                 seconds_noisy=sum(c["provenance"]["seconds_noisy"] for c in cells),
                                 partial=len(have) < len(names))
+    if with_extension:
+        os.makedirs(os.path.join(WORK_DIR, "extension"), exist_ok=True)
+        target = os.path.join(WORK_DIR, "extension", _cell_name(n, h, lam))
+        _write_atomic(target, _jsonable(merged))
+        return target
     target = os.path.join(WORK_DIR, _cell_name(n, h, lam))
     if os.path.exists(target):
         old = os.path.join(WORK_DIR, "superseded", time.strftime("%Y-%m-%d"),
@@ -471,6 +485,9 @@ def main() -> None:
                     help="omit the ideal reference (shards other than the one carrying it)")
     ap.add_argument("--merge-shards", metavar="N:h:lam", default=None)
     ap.add_argument("--partial", action="store_true", help="--merge-shards with missing shards")
+    ap.add_argument("--with-extension", action="store_true",
+                    help="--merge-shards also pools the declared extension shards, into "
+                         "runs/q3_sweep/extension/ (the re-run cell file is left alone)")
     ap.add_argument("--out-dir", default=None, help="write the cell JSON here instead")
     ap.add_argument("--allow-reduced", metavar="REASON", default=None,
                     help="accept settings below / different from config, recording REASON")
@@ -482,7 +499,8 @@ def main() -> None:
         return
     if args.merge_shards:
         n_s, h_s, lam_s = args.merge_shards.split(":")
-        print("wrote", merge_shards(int(n_s), float(h_s), float(lam_s), partial=args.partial))
+        print("wrote", merge_shards(int(n_s), float(h_s), float(lam_s), partial=args.partial,
+                                    with_extension=args.with_extension))
         return
     if not args.cell:
         ap.error("--cell N:h:lam (or --merge)")
